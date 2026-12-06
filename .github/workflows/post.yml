@@ -18,22 +18,70 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Generate 5 Videos
+      - name: Check Files
+        run: |
+          echo "=== FILES ==="
+          ls -la
+          cat PROMPT.md || echo "NO PROMPT.MD - WILL USE DEFAULT"
+          echo "=== SECRET EXISTS? ==="
+          if [ -z "${{ secrets.GEMINI_API_KEY }}" ]; then echo "ERROR: NO GEMINI KEY"; else echo "KEY OK - length ${#GEMINI_API_KEY}"; fi
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      - name: Generate 5 Videos - REAL PRODUCTION
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           pip install requests
           python3 - << 'PYEOF'
-          import os, datetime, json, urllib.request, base64, re, wave, urllib.parse, time
+          import os, datetime, json, urllib.request, base64, re, wave, urllib.parse, time, traceback, subprocess
           today = datetime.date.today().isoformat()
-          api_key = os.environ['GEMINI_API_KEY']
+          api_key = os.environ.get('GEMINI_API_KEY','')
+          print(f"START TODAY={today} KEY_LEN={len(api_key)}")
+          if not api_key:
+              print("FATAL: NO API KEY")
+              raise SystemExit(1)
 
-          def call_gemini(model, payload):
+          def call_gemini(model, payload, timeout=300):
               url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
               data = json.dumps(payload).encode()
               req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
-              with urllib.request.urlopen(req, timeout=300) as r:
-                  return json.loads(r.read().decode())
+              try:
+                  with urllib.request.urlopen(req, timeout=timeout) as r:
+                      return json.loads(r.read().decode())
+              except Exception as e:
+                  try:
+                      err = e.read().decode()[:1000]
+                  except:
+                      err = str(e)
+                  print(f"GEMINI ERROR {model}: {err}")
+                  raise
+
+          DEFAULT_PROMPT = """
+          أنت منتج محتوى لقناة نور. أخرج عمل واحد بهذا الشكل بالظبط:
+          ## العنوان
+          عنوان واحد
+          ## التصنيف
+          قصة أو حديث أو دعاء
+          ## النص المنطوق
+          اكتب هنا النص الذي سيتم نطقه فقط، بالعامية المصرية البسيطة، 55 ثانية، ابدأ مباشرة في الموضوع بدون أي مقدمات إدارية، بدون كلمة إنتاج اليوم أو التصنيف أو وصف الصورة.
+          ## وصف الصورة
+          وصف صورة سينمائية عمودية 9:16، بدون أي نص داخل الصورة، إضاءة دافئة هادئة
+          ## الهاشتاجات
+          5 هاشتاجات
+          """
+
+          if os.path.exists("PROMPT.md"):
+              with open("PROMPT.md", encoding="utf-8") as f:
+                  base_prompt = f.read()
+              print("PROMPT LOADED FROM FILE len=", len(base_prompt))
+          else:
+              base_prompt = DEFAULT_PROMPT
+              print("PROMPT USE DEFAULT")
+
+          log_text = ""
+          if os.path.exists("production_log.md"):
+              with open("production_log.md", encoding="utf-8") as f:
+                  log_text = f.read()[-4000:]
 
           topics = [
               "قصة مؤثرة من السيرة أو قصص الأنبياء",
@@ -43,33 +91,42 @@ jobs:
               "قصة توبة أو معجزة أو كرم من كرم الله",
           ]
 
-          with open("PROMPT.md", encoding="utf-8") as f:
-              base_prompt = f.read()
-          log_text = ""
-          if os.path.exists("production_log.md"):
-              with open("production_log.md", encoding="utf-8") as f:
-                  log_text = f.read()[-4000:]
-
           for idx, topic in enumerate(topics, start=1):
               folder = f"content/{today}/video{idx}"
               os.makedirs(folder, exist_ok=True)
-              print(f"\n===== START VIDEO {idx} - {topic} =====")
+              print(f"\n========== VIDEO {idx} : {topic} ==========")
               try:
-                  full_prompt = base_prompt + f"\n\nالموضوع المطلوب اليوم لهذا الفيديو: {topic}\nسجل سابق لا تكرره:\n" + log_text
-                  res = call_gemini("gemini-2.5-flash", {"contents": [{"parts": [{"text": full_prompt}]}]})
-                  text = res["candidates"][0]["content"]["parts"][0]["text"]
+                  # ---- 1. النص مع محاولة تانية لو فشل ----
+                  text = ""
+                  for attempt in range(2):
+                      try:
+                          full_prompt = base_prompt + f"\n\nالموضوع المطلوب لهذا الفيديو: {topic}\nلا تكرر هذا السجل:\n" + log_text[-2000:]
+                          res = call_gemini("gemini-2.5-flash", {"contents": [{"parts": [{"text": full_prompt}]}]})
+                          text = res["candidates"][0]["content"]["parts"][0]["text"]
+                          if len(text) > 300:
+                              break
+                          print(f"TEXT TOO SHORT attempt {attempt} len={len(text)}")
+                      except Exception as e:
+                          print(f"TEXT ATTEMPT {attempt} FAIL: {e}")
+                          time.sleep(5)
+                  if not text or len(text) < 100:
+                      print(f"TEXT FAIL VIDEO {idx} - SKIP, create placeholder")
+                      text = f"## العنوان\n{topic}\n## التصنيف\nقصة\n## النص المنطوق\nكان هناك رجل طيب القلب، كان يدعو الله في كل ليلة، وكان الله يستجيب له، لأن قلبه كان صادقا. لا تيأس أبدا من رحمة الله، فالله قريب منك، يسمع دعاءك، ويرى دموعك، وسيفرج همك قريبا بإذن الله. فقط ثق بالله واستمر في الدعاء.\n## وصف الصورة\nرجل يدعو الله في مسجد هادئ بإضاءة ذهبية دافئة، سماء جميلة، سلام وطمأنينة\n## الهاشتاجات\n#نور #دعاء #قصص #إيمان #راحة"
                   with open(f"{folder}/post.md", "w", encoding="utf-8") as f:
                       f.write(f"# فيديو {idx} - {today} - {topic}\n\n" + text)
                   with open("production_log.md", "a", encoding="utf-8") as f:
                       f.write(f"\n\n---\n## {today} - video{idx} - {topic}\n" + text[:800])
                   log_text += "\n" + text[:800]
+                  print(f"TEXT DONE {idx} len={len(text)}")
 
+                  # ---- 2. النص المنطوق ----
                   voice_text = ""
                   m = re.search(r"النص المنطوق\s*[:\-]?\s*(.*?)(?=\n\s*##\s*وصف|\n\s*##\s*الهاشتاجات|$)", text, re.S)
                   if m:
                       voice_text = m.group(1).strip()
                   if len(voice_text) < 30:
-                      tmp = re.sub(r"## العنوان.*?(?=\n##)", "", text, flags=re.S)
+                      tmp = text
+                      tmp = re.sub(r"## العنوان.*?(?=\n##)", "", tmp, flags=re.S)
                       tmp = re.sub(r"## التصنيف.*?(?=\n##)", "", tmp, flags=re.S)
                       tmp = re.sub(r"## وصف الصورة.*?(?=\n##|$)", "", tmp, flags=re.S)
                       tmp = re.sub(r"## الهاشتاجات.*", "", tmp, flags=re.S)
@@ -78,82 +135,113 @@ jobs:
                       voice_text = voice_text.replace(bad, "")
                   voice_text = re.sub(r"[#\*\[\]]", "", voice_text).strip()[:2800]
                   if len(voice_text) < 20:
-                      voice_text = re.sub(r"[#\*]", "", text)[:2500]
+                      voice_text = "كان هناك رجل يدعو الله كل ليلة، وكان الله يستجيب له. لا تيأس من رحمة الله أبدا."
                   with open(f"{folder}/voice_script.txt", "w", encoding="utf-8") as f:
                       f.write(voice_text)
-                  print("VOICE TEXT:", voice_text[:150])
+                  print(f"VOICE TEXT {idx}: {voice_text[:180]}")
 
-                  try:
-                      voice_name = "Charon" if any(x in text for x in ["شيخ", "دعاء", "حديث", "قرآن"]) else "Kore"
-                      payload_tts = {"contents": [{"parts": [{"text": voice_text}]}], "generationConfig": {"responseModalities": ["AUDIO"], "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice_name}}}}}
-                      res_tts = call_gemini("gemini-2.5-flash-preview-tts", payload_tts)
-                      pcm = base64.b64decode(res_tts["candidates"][0]["content"]["parts"][0]["inlineData"]["data"])
-                      with wave.open(f"{folder}/voice.wav", "wb") as w:
-                          w.setnchannels(1); w.setsampwidth(2); w.setframerate(24000); w.writeframes(pcm)
-                      print(f"VOICE DONE {idx}")
-                  except Exception as e:
-                      print(f"VOICE FAIL {idx}:", e)
-
-                  try:
-                      m2 = re.search(r"وصف الصورة\s*(.*?)(?=\n##|$)", text, re.S)
-                      img_desc = re.sub(r"[#\*]", "", m2.group(1).strip() if m2 else voice_text[:500])[:800]
-                      img_prompt = f"Beautiful cinematic spiritual Islamic art, vertical 9:16, no text, no letters, no watermark, warm peaceful golden light, ultra detailed: {img_desc}"
-                      done = False
+                  # ---- 3. الصوت ----
+                  voice_done = False
+                  for tts_model in ["gemini-2.5-flash-preview-tts", "gemini-2.5-pro-preview-tts"]:
                       try:
-                          payload_img = {"contents": [{"parts": [{"text": img_prompt}]}], "generationConfig": {"imageConfig": {"aspectRatio": "9:16"}}}
-                          res2 = call_gemini("gemini-3-pro-image-preview", payload_img)
+                          voice_name = "Charon" if any(x in text for x in ["شيخ", "دعاء", "حديث", "قرآن"]) else "Kore"
+                          payload_tts = {"contents": [{"parts": [{"text": voice_text}]}], "generationConfig": {"responseModalities": ["AUDIO"], "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice_name}}}}}
+                          res_tts = call_gemini(tts_model, payload_tts)
+                          pcm = base64.b64decode(res_tts["candidates"][0]["content"]["parts"][0]["inlineData"]["data"])
+                          with wave.open(f"{folder}/voice.wav", "wb") as w:
+                              w.setnchannels(1); w.setsampwidth(2); w.setframerate(24000); w.writeframes(pcm)
+                          print(f"VOICE DONE {idx} model={tts_model} size={len(pcm)}")
+                          voice_done = True
+                          break
+                      except Exception as e:
+                          print(f"VOICE FAIL {idx} model={tts_model}: {str(e)[:500]}")
+                          time.sleep(3)
+                  if not voice_done:
+                      print(f"VOICE FAILED ALL {idx}")
+
+                  # ---- 4. الصورة ----
+                  m2 = re.search(r"وصف الصورة\s*(.*?)(?=\n##|$)", text, re.S)
+                  img_desc = re.sub(r"[#\*]", "", m2.group(1).strip() if m2 else voice_text[:500])[:800]
+                  if len(img_desc) < 10:
+                      img_desc = "peaceful mosque golden light prayer spiritual calm"
+                  img_prompt = f"Beautiful cinematic spiritual Islamic art, vertical 9:16, no text, no letters, no watermark, warm peaceful golden light, ultra detailed: {img_desc}"
+                  img_done = False
+                  # نانو بانانا 2
+                  try:
+                      payload_img = {"contents": [{"parts": [{"text": img_prompt}]}], "generationConfig": {"imageConfig": {"aspectRatio": "9:16"}}}
+                      res2 = call_gemini("gemini-3-pro-image-preview", payload_img)
+                      for p in res2["candidates"][0]["content"]["parts"]:
+                          if "inlineData" in p:
+                              with open(f"{folder}/image.png", "wb") as f:
+                                  f.write(base64.b64decode(p["inlineData"]["data"]))
+                              print(f"IMAGE DONE {idx} - NANO BANANA 2")
+                              img_done = True
+                              break
+                  except Exception as e:
+                      print(f"NANO 2 FAIL {idx}: {str(e)[:500]}")
+                  # نانو بانانا 1
+                  if not img_done:
+                      try:
+                          res2 = call_gemini("gemini-2.5-flash-image", {"contents": [{"parts": [{"text": img_prompt}]}]})
                           for p in res2["candidates"][0]["content"]["parts"]:
                               if "inlineData" in p:
                                   with open(f"{folder}/image.png", "wb") as f:
                                       f.write(base64.b64decode(p["inlineData"]["data"]))
-                                  print(f"IMAGE DONE {idx} - NANO BANANA 2")
-                                  done = True
+                                  print(f"IMAGE DONE {idx} - NANO BANANA 1")
+                                  img_done = True
                                   break
                       except Exception as e:
-                          print(f"NANO 2 FAIL {idx}:", str(e)[:300])
-                      if not done:
-                          try:
-                              res2 = call_gemini("gemini-2.5-flash-image", {"contents": [{"parts": [{"text": img_prompt}]}]})
-                              for p in res2["candidates"][0]["content"]["parts"]:
-                                  if "inlineData" in p:
-                                      with open(f"{folder}/image.png", "wb") as f:
-                                          f.write(base64.b64decode(p["inlineData"]["data"]))
-                                      print(f"IMAGE DONE {idx} - NANO BANANA 1")
-                                      done = True
-                                      break
-                          except Exception as e:
-                              print(f"NANO 1 FAIL {idx}:", str(e)[:300])
-                      if not done:
+                          print(f"NANO 1 FAIL {idx}: {str(e)[:500]}")
+                  # بديل مجاني - لازم تطلع
+                  if not img_done:
+                      try:
                           safe = urllib.parse.quote(f"cinematic spiritual Islamic art, warm light, peaceful, no text, {img_desc[:400]}")
                           url_img = f"https://image.pollinations.ai/prompt/{safe}?width=1080&height=1920&nologo=true&seed={int(time.time())+idx}"
                           req_img = urllib.request.Request(url_img, headers={"User-Agent": "Mozilla/5.0"})
                           with urllib.request.urlopen(req_img, timeout=120) as r:
                               d = r.read()
+                              print(f"FALLBACK SIZE {idx}: {len(d)}")
                               if len(d) > 10000:
                                   with open(f"{folder}/image.png", "wb") as f:
                                       f.write(d)
                                   print(f"IMAGE DONE {idx} - FALLBACK")
-                  except Exception as e:
-                      print(f"IMAGE FAIL {idx}:", e)
+                                  img_done = True
+                      except Exception as e:
+                          print(f"FALLBACK FAIL {idx}: {e}")
 
+                  # ---- 5. الفيديو - بسيط ومضمون ----
                   try:
-                      import subprocess
-                      if os.path.exists(f"{folder}/image.png") and os.path.exists(f"{folder}/voice.wav"):
-                          subprocess.run(["ffmpeg","-y","-loop","1","-i",f"{folder}/image.png","-i",f"{folder}/voice.wav","-filter_complex","[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,zoompan=z='min(zoom+0.0008,1.15)':d=900:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s=1080x1920:fps=30[v]","-map","[v]","-map","1:a","-c:v","libx264","-pix_fmt","yuv420p","-c:a","aac","-b:a","192k","-shortest",f"{folder}/video.mp4"], check=True)
-                          print(f"VIDEO DONE {idx}")
-                      elif os.path.exists(f"{folder}/voice.wav"):
-                          subprocess.run(["ffmpeg","-y","-f","lavfi","-i","color=c=0x1a1a2e:s=1080x1920:d=60","-i",f"{folder}/voice.wav","-c:v","libx264","-pix_fmt","yuv420p","-c:a","aac","-b:a","192k","-shortest",f"{folder}/video.mp4"], check=True)
-                          print(f"VIDEO DONE {idx} - AUDIO ONLY")
+                      has_img = os.path.exists(f"{folder}/image.png")
+                      has_voice = os.path.exists(f"{folder}/voice.wav")
+                      print(f"VIDEO CHECK {idx}: img={has_img} voice={has_voice}")
+                      if has_img and has_voice:
+                          cmd = ["ffmpeg","-y","-loop","1","-i",f"{folder}/image.png","-i",f"{folder}/voice.wav","-vf","scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920","-c:v","libx264","-pix_fmt","yuv420p","-c:a","aac","-b:a","192k","-shortest",f"{folder}/video.mp4"]
+                          r = subprocess.run(cmd, capture_output=True, text=True)
+                          print(f"VIDEO FFMPEG {idx} return={r.returncode} err={r.stderr[-500:] if r.stderr else ''}")
+                      elif has_voice:
+                          cmd = ["ffmpeg","-y","-f","lavfi","-i","color=c=0x1a1a2e:s=1080x1920:d=60","-i",f"{folder}/voice.wav","-c:v","libx264","-pix_fmt","yuv420p","-c:a","aac","-b:a","192k","-shortest",f"{folder}/video.mp4"]
+                          subprocess.run(cmd, capture_output=True)
+                          print(f"VIDEO DONE {idx} AUDIO ONLY")
+                      else:
+                          print(f"VIDEO SKIP {idx} NO VOICE")
+                      if os.path.exists(f"{folder}/video.mp4"):
+                          print(f"VIDEO DONE {idx} size={os.path.getsize(f'{folder}/video.mp4')}")
                   except Exception as e:
-                      print(f"VIDEO FAIL {idx}:", e)
-
+                      print(f"VIDEO FAIL {idx}: {e}")
+                      traceback.print_exc()
                   print(f"===== DONE VIDEO {idx} =====")
                   time.sleep(5)
               except Exception as e:
-                  print(f"VIDEO {idx} TOTAL FAIL:", e)
+                  print(f"TOTAL FAIL VIDEO {idx}: {e}")
+                  traceback.print_exc()
                   continue
-          print("ALL 5 DONE")
+          print("ALL DONE")
           PYEOF
+      - name: Show Result
+        run: |
+          echo "=== RESULT ==="
+          find content -type f | head -n 100
+          ls -lh content/*/*/* || true
       - name: Save
         run: |
           git config user.name "noor-bot"
