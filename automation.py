@@ -1,59 +1,36 @@
 import os
 import requests
+import datetime
 
-# المفاتيح من Secrets
-AI_API_KEY = os.environ.get("AI_API_KEY")
-FACEBOOK_PAGE_ID = os.environ.get("FACEBOOK_PAGE_ID")
-FACEBOOK_PAGE_TOKEN = os.environ.get("FACEBOOK_PAGE_TOKEN")
+# 1. قراءة المفتاح
+API_KEY = os.environ.get("GEMINI_API_KEY", "")
+print(f"START TODAY={datetime.date.today()} KEY_LEN={len(API_KEY)}")
 
-def stage_1_make_content():
-    print("Reading PROMPT.txt...")
-    with open("PROMPT.txt", "r", encoding="utf-8") as f:
-        prompt = f.read()
+if not API_KEY:
+    print("FATAL: NO API KEY")
+    raise SystemExit(1)
 
-    print("Calling Groq...")
-    url = "https://api.groq.com/openai/v1/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {AI_API_KEY}",
-        "Content-Type": "application/json"
-    }
-    data = {
-       "model": "openai/gpt-oss-20b",
-        "messages": [
-            {"role": "user", "content": prompt}
-        ],
-        "temperature": 0.7
-    }
+# 2. نجيب فكرة فيديو من جيميناي
+url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key={API_KEY}"
+payload = {
+    "contents": [{"parts": [{"text": "اكتبي فكرة فيديو قصير بالعربي المصري عن نصيحة يومية، عنوان جذاب + سكريبت 30 ثانية + 3 هاشتاجات"}]}]
+}
 
-    r = requests.post(url, headers=headers, json=data, timeout=60)
-    print("Groq status:", r.status_code)
-    print("Groq response:", r.text[:1000])
+print("Calling Gemini...")
+res = requests.post(url, json=payload, timeout=60)
+print(f"Gemini Status: {res.status_code}")
 
-    if r.status_code != 200:
-        raise Exception(f"Groq Error: {r.text}")
+if res.status_code != 200:
+    print(f"Gemini Error: {res.text[:500]}")
+    raise SystemExit(1)
 
-    result = r.json()
-    content = result["choices"][0]["message"]["content"]
-    print("Content created successfully!")
-    return content
+text = res.json()["candidates"][0]["content"]["parts"][0]["text"]
+print("--- VIDEO SCRIPT ---")
+print(text)
 
-def stage_2_post_to_facebook(text):
-    print("Posting to Facebook...")
-    url = f"https://graph.facebook.com/v19.0/{FACEBOOK_PAGE_ID}/feed"
-    data = {
-        "message": text,
-        "access_token": FACEBOOK_PAGE_TOKEN
-    }
-    r = requests.post(url, data=data, timeout=60)
-    print("Facebook status:", r.status_code)
-    print("Facebook response:", r.text)
-    if r.status_code != 200:
-        raise Exception(f"Facebook Error: {r.text}")
-    print("Posted successfully!")
+# 3. حفظ الفيديو كملف نصي دلوقتي عشان نتأكد انه اشتغل
+os.makedirs("output", exist_ok=True)
+with open("output/video_1.txt", "w", encoding="utf-8") as f:
+    f.write(text)
 
-if __name__ == "__main__":
-    content = stage_1_make_content()
-    print("--- CONTENT ---")
-    print(content)
-    print("--- END ---")
-    stage_2_post_to_facebook(content)
+print("SUCCESS: 1 VIDEO DONE")
